@@ -9,3 +9,5 @@
 *.vmdk
 *-flat.vmdk
 *-ctk.vmdk
+
+vms.csv

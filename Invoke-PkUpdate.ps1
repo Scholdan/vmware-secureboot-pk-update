@@ -1019,7 +1019,7 @@ function Invoke-PkUpdateForVm {
         Write-Status "Detaching PK disk '$attachPkDiskPath'..."
         $postUpdateSnapshots = Get-Snapshot -VM $vm -ErrorAction SilentlyContinue
         if ($postUpdateSnapshots) {
-            Write-StatusWarning "Skipping PK disk detach because snapshot(s) exist. VMware does not allow removing a virtual disk that is part of a snapshot chain. Remove snapshot(s) first, then detach the PK disk."
+            Write-StatusWarning "Skipping PK disk detach: snapshot(s) exist. Remove snapshot(s) first, then detach the PK disk."
         }
         else {
             $pkDisk = @(Find-PkHardDisk -VM $vm -TargetDatastorePath $attachPkDiskPath)

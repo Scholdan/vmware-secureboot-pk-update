@@ -38,7 +38,7 @@ Optional environment-based configuration:
 - `VC_PASS`
 - `PK_VMDK_PATH`
 
-Example:
+Linux/macOS shell example:
 
 ```bash
 export VC_SERVER="vcenter.example.local"
@@ -48,9 +48,31 @@ export VC_PASS
 export PK_VMDK_PATH='[iso] secureboot.vmdk'
 ```
 
-## Usage
+Windows PowerShell example:
+
+```powershell
+$env:VC_SERVER = "vcenter.example.local"
+$env:VC_USER = "administrator@vsphere.local"
+$env:VC_PASS = Read-Host "vCenter password"
+$env:PK_VMDK_PATH = "[iso] secureboot.vmdk"
+```
 
 ## Usage
+
+`Invoke-PkUpdate.ps1` does not prompt for credentials when started with `-File`.
+Use one of these approaches:
+
+1. Connect first in the same PowerShell process (`Connect-VIServer ...`) and then run the script.
+2. Pass `-VCServer`, `-Username`, and `-Password`.
+3. Set `VC_SERVER`, `VC_USER`, and `VC_PASS` environment variables.
+
+Important: set environment variables in the same shell/process family that launches `pwsh`.
+`export` in WSL/bash does not populate `$env:*` in Windows PowerShell sessions (and vice versa).
+
+Path style note:
+
+- Linux/macOS shells typically use `./Invoke-PkUpdate.ps1`.
+- Windows PowerShell typically uses `.\Invoke-PkUpdate.ps1`.
 
 ### Single VM Mode
 
@@ -58,6 +80,12 @@ Run full PK update workflow:
 
 ```bash
 pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm"
+```
+
+Windows PowerShell equivalent:
+
+```powershell
+.\Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -Username "administrator@vsphere.local" -Password (Read-Host "vCenter password" -AsSecureString)
 ```
 
 Run cleanup-only mode:
@@ -95,13 +123,19 @@ Run batch mode:
 pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -CsvPath "./vms.csv"
 ```
 
+Batch behavior:
+
+- The script processes each VM row in order and prints a batch summary at the end.
+- If any VM fails or is aborted, the script throws at the end so automation can detect a non-success run.
+
 ### Connection Reuse
 
-If you already have an active vCenter connection in your PowerShell session, you can omit `-VCServer`:
+If you already have an active vCenter connection in your PowerShell session, you can omit `-VCServer`.
+This only works when `Connect-VIServer` and `Invoke-PkUpdate.ps1` run in the same PowerShell process/session:
 
 ```powershell
 Connect-VIServer -Server "vcenter.example.local"  # once
-pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VMName "target-vm"  # reuses connection
+.\Invoke-PkUpdate.ps1 -VMName "target-vm"  # reuses the same PowerShell session connection
 ```
 
 ## PK Disk Preparation (VMDK)
@@ -146,7 +180,38 @@ Run `check-pk.ps1` to list all UEFI VMs with Secure Boot enabled and their `PK-F
 pwsh -NoProfile -File ./check-pk.ps1
 ```
 
-(Requires an active vCenter connection or set `VC_SERVER`/`VC_USER`/`VC_PASS` first.)
+To check only specific VMs from a CSV:
+
+```bash
+pwsh -NoProfile -File ./check-pk.ps1 -VCServer "vcenter.example.local" -CsvPath "./vms.csv"
+```
+
+CSV format:
+
+```csv
+VMName
+vmware-linux
+webserver-01
+```
+
+`check-pk.ps1` also requires either an active `Connect-VIServer` connection in the same session or `VC_SERVER`/`VC_USER`/`VC_PASS` to be set first.
+
+## Troubleshooting
+
+If you see this error:
+
+`No existing vCenter connection was found in this PowerShell process, and no credentials were provided.`
+
+it means the script started without reusable `Connect-VIServer` context and without credentials.
+Fix by either connecting first in the same shell, or by passing `-Username`/`-Password` (or setting `VC_USER`/`VC_PASS`).
+
+Quick check:
+
+```bash
+pwsh -NoProfile -Command '"VC_SERVER=$env:VC_SERVER"; "VC_USER=$env:VC_USER"; "VC_PASS_SET=$([bool]$env:VC_PASS)"'
+```
+
+If any value is missing, set it in the shell where you run `pwsh -File`.
 
 ## Logging
 
