@@ -807,6 +807,126 @@ function Find-PkHardDisk {
     return @($byLeaf)
 }
 
+function Get-PkDiskScsiAddress {
+    param(
+        [Parameter(Mandatory = $true)]
+        [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDatastorePath
+    )
+
+    $targetParts = Parse-DatastorePath -PathValue $TargetDatastorePath
+    $targetRelative = $targetParts.Relative
+    $targetLeaf = ($targetRelative -split '/')[-1]
+
+    $vmView = Get-CurrentVMView -VM $VM
+    $controllersByKey = @{}
+    foreach ($device in $vmView.Config.Hardware.Device) {
+        if ($device -is [VMware.Vim.VirtualSCSIController]) {
+            $controllersByKey[[int]$device.Key] = $device
+        }
+    }
+
+    $matches = @($vmView.Config.Hardware.Device | Where-Object {
+        ($_ -is [VMware.Vim.VirtualDisk]) -and $_.Backing -and $_.Backing.FileName -and (
+            $_.Backing.FileName -eq $TargetDatastorePath -or
+            $_.Backing.FileName.EndsWith($targetRelative) -or
+            $_.Backing.FileName.EndsWith("/$targetLeaf")
+        )
+    })
+
+    if ($matches.Count -eq 0) {
+        throw "Attached PK disk '$TargetDatastorePath' could not be found on VM '$($VM.Name)' after attach."
+    }
+
+    if ($matches.Count -gt 1) {
+        $paths = ($matches | ForEach-Object { $_.Backing.FileName }) -join ", "
+        throw "Attached PK disk '$TargetDatastorePath' matched multiple VM disks: $paths"
+    }
+
+    $disk = $matches[0]
+    $controller = $controllersByKey[[int]$disk.ControllerKey]
+    if (-not $controller) {
+        throw "Unable to resolve SCSI controller for attached PK disk '$TargetDatastorePath'."
+    }
+
+    return [pscustomobject]@{
+        BusNumber  = [int]$controller.BusNumber
+        UnitNumber = [int]$disk.UnitNumber
+    }
+}
+
+function Move-PkDiskToLastScsiUnit {
+    param(
+        [Parameter(Mandatory = $true)]
+        [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDatastorePath
+    )
+
+    $pkDisk = @(Find-PkHardDisk -VM $VM -TargetDatastorePath $TargetDatastorePath)
+    if ($pkDisk.Count -ne 1) {
+        throw "Expected exactly one attached PK disk for '$TargetDatastorePath', found $($pkDisk.Count)."
+    }
+
+    $vmView = Get-CurrentVMView -VM $VM
+    $pkDiskDevice = $pkDisk[0].ExtensionData
+    $controllers = @($vmView.Config.Hardware.Device | Where-Object {
+        $_ -is [VMware.Vim.VirtualSCSIController]
+    } | Sort-Object -Property BusNumber -Descending)
+
+    if ($controllers.Count -eq 0) {
+        throw "VM '$($VM.Name)' has no SCSI controllers."
+    }
+
+    $targetController = $null
+    $targetUnit = $null
+    foreach ($controller in $controllers) {
+        $usedUnits = @($vmView.Config.Hardware.Device | Where-Object {
+            ($_ -is [VMware.Vim.VirtualDisk]) -and
+            $_.ControllerKey -eq $controller.Key -and
+            $_.Key -ne $pkDiskDevice.Key
+        } | ForEach-Object { [int]$_.UnitNumber })
+
+        $maxUnit = 15
+        if ($controller -is [VMware.Vim.ParaVirtualSCSIController]) {
+            $maxUnit = 64
+        }
+
+        $unit = @($maxUnit..0) |
+            Where-Object { $_ -ne 7 -and $usedUnits -notcontains $_ } |
+            Select-Object -First 1
+
+        if ($null -ne $unit) {
+            $targetController = $controller
+            $targetUnit = [int]$unit
+            break
+        }
+    }
+
+    if ($null -eq $targetUnit) {
+        throw "No available SCSI unit found on existing SCSI controllers for PK disk."
+    }
+
+    if ([int]$pkDiskDevice.ControllerKey -eq [int]$targetController.Key -and [int]$pkDiskDevice.UnitNumber -eq [int]$targetUnit) {
+        Write-Status "PK disk already attached at SCSI $($targetController.BusNumber):$targetUnit."
+        return
+    }
+
+    $spec = New-Object VMware.Vim.VirtualMachineConfigSpec
+    $spec.DeviceChange = @(New-Object VMware.Vim.VirtualDeviceConfigSpec)
+    $spec.DeviceChange[0].Operation = "edit"
+    $spec.DeviceChange[0].Device = $pkDiskDevice
+    $spec.DeviceChange[0].Device.ControllerKey = $targetController.Key
+    $spec.DeviceChange[0].Device.UnitNumber = [int]$targetUnit
+
+    Write-Status "Moving PK disk to SCSI $($targetController.BusNumber):$targetUnit..."
+    $taskRef = $vmView.ReconfigVM_Task($spec)
+    Remove-VimTaskAndWait -TaskRef $taskRef -ActionName "ReconfigVM_Task move PK disk"
+}
+
 function New-UsbKeyEvent {
     param(
         [Parameter(Mandatory = $true)]
@@ -990,6 +1110,11 @@ function Invoke-PkUpdateForVm {
         else {
             Write-Status "PK disk already attached, continuing."
         }
+
+        Move-PkDiskToLastScsiUnit -VM $vm -TargetDatastorePath $attachPkDiskPath
+
+        $pkDiskScsiAddress = Get-PkDiskScsiAddress -VM $vm -TargetDatastorePath $attachPkDiskPath
+        Write-Status "PK disk attached at SCSI $($pkDiskScsiAddress.BusNumber):$($pkDiskScsiAddress.UnitNumber)."
 
         Write-Status "Creating snapshot '$($Target.SnapshotName)'..."
         New-Snapshot -VM $vm -Name $Target.SnapshotName -Description "Pre Microsoft PK enrollment" -Memory:$false -Quiesce:$false | Out-Null
