@@ -27,6 +27,7 @@ PowerCLI automation for VMware Secure Boot Platform Key (PK) enrollment with sna
 ## Scripts
 
 - `Invoke-PkUpdate.ps1` - Main workflow
+- `Invoke-KekUpdate.ps1` - Separate KEK update workflow
 - `check-pk.ps1` - Status checker (lists UEFI VMs and their PK-Fixed tag status)
 
 ## Environment Variables
@@ -37,6 +38,7 @@ Optional environment-based configuration:
 - `VC_USER`
 - `VC_PASS`
 - `PK_VMDK_PATH`
+- `SECUREBOOT_DISK_PATH` for `Invoke-KekUpdate.ps1`
 
 Linux/macOS shell example:
 
@@ -46,6 +48,7 @@ export VC_USER="administrator@vsphere.local"
 read -rsp 'vCenter password: ' VC_PASS; echo
 export VC_PASS
 export PK_VMDK_PATH='[iso] secureboot.vmdk'
+export SECUREBOOT_DISK_PATH='[iso] securebootkek.vmdk'
 ```
 
 Windows PowerShell example:
@@ -55,6 +58,7 @@ $env:VC_SERVER = "vcenter.example.local"
 $env:VC_USER = "administrator@vsphere.local"
 $env:VC_PASS = Read-Host "vCenter password"
 $env:PK_VMDK_PATH = "[iso] secureboot.vmdk"
+$env:SECUREBOOT_DISK_PATH = "[iso] securebootkek.vmdk"
 ```
 
 ## Usage
@@ -100,12 +104,24 @@ Override PK disk path directly:
 pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -PkDiskPath "[iso] secureboot.vmdk"
 ```
 
+Run the separate KEK update workflow using the same certificate disk path:
+
+```bash
+pwsh -NoProfile -File ./Invoke-KekUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -DiskPath "[iso] securebootkek.vmdk"
+```
+
 ### Batch Mode (CSV)
 
 Create a CSV file with the following columns:
 
 - `VMName` (required)
 - `PkDiskPath` (optional - defaults to global `-PkDiskPath`)
+- `SnapshotName` (optional - auto-generated if omitted)
+
+For `Invoke-KekUpdate.ps1`, use `DiskPath` instead of `PkDiskPath`:
+
+- `VMName` (required)
+- `DiskPath` (optional - defaults to global `-DiskPath`)
 - `SnapshotName` (optional - auto-generated if omitted)
 
 Example `vms.csv`:
@@ -117,10 +133,25 @@ webserver-01,[iso] secureboot.vmdk,
 db-server-02,
 ```
 
+Example KEK CSV:
+
+```csv
+VMName,DiskPath,SnapshotName
+vmware-linux,[iso] securebootkek.vmdk,pre-kek-update-vmware-linux-20260410
+webserver-01,[iso] securebootkek.vmdk,
+db-server-02,
+```
+
 Run batch mode:
 
 ```bash
 pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -CsvPath "./vms.csv"
+```
+
+Run KEK batch mode:
+
+```bash
+pwsh -NoProfile -File ./Invoke-KekUpdate.ps1 -VCServer "vcenter.example.local" -CsvPath "./kek-vms.csv"
 ```
 
 Batch behavior:
@@ -168,9 +199,13 @@ Windows example:
 
 Then place or upload the prepared VMDK in a datastore and set `PK_VMDK_PATH`.
 
+For KEK updates, copy `KEK-2023.der` to the same FAT32 disk and run `Invoke-KekUpdate.ps1` with `-DiskPath` or `SECUREBOOT_DISK_PATH`.
+
 ## Tagging
 
 On successful completion, the script adds a vCenter tag (`PK-Fixed`) to the VM in the category `PK Update Status`. This helps track which VMs have been updated.
+
+`Invoke-KekUpdate.ps1` assigns `KEK-Fixed` in the `KEK Update Status` category.
 
 ## Status Checker
 
