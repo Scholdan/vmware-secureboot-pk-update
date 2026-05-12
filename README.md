@@ -1,16 +1,16 @@
-# vmware-secureboot-pk-update
+# vmware-secureboot-update
 
-PowerCLI automation for VMware Secure Boot Platform Key (PK) enrollment with snapshot-aware safety checks, HID firmware navigation, and artifact cleanup.
+PowerCLI automation for VMware Secure Boot PK and KEK enrollment with snapshot-aware safety checks, HID firmware navigation, and artifact cleanup.
 
 ## Features
 
 - Pre-checks VM snapshot state before starting.
-- Copies PK VMDK to the target VM datastore folder.
-- Attaches PK disk, creates snapshot, and enables required EFI settings.
+- Copies the update VMDK to the target VM datastore folder.
+- Attaches the update disk, creates snapshot, and enables required EFI settings.
 - Sends USB HID keystrokes to drive firmware enrollment menus.
 - Cleans up EFI settings and restores normal boot behavior.
-- Supports cleanup-only mode to remove snapshots, detach disk, and delete staged PK VMDK.
-- Adds a `PK-Fixed` vCenter tag to mark completed VMs.
+- Supports cleanup-only mode to remove snapshots, detach disk, and delete the staged VMDK.
+- Adds a mode-specific vCenter tag (`PK-Fixed` or `KEK-Fixed`) to mark completed VMs.
 - Writes append-only JSONL run logs.
 - Supports single VM or batch mode via CSV.
 - Reuses existing vCenter connection if already connected.
@@ -26,8 +26,7 @@ PowerCLI automation for VMware Secure Boot Platform Key (PK) enrollment with sna
 
 ## Scripts
 
-- `Invoke-PkUpdate.ps1` - Main workflow
-- `Invoke-KekUpdate.ps1` - Separate KEK update workflow
+- `Invoke-SecureBootUpdate.ps1` - PK/KEK workflow with disk copy/stage/attach logic
 - `check-pk.ps1` - Status checker (lists UEFI VMs and their PK-Fixed tag status)
 
 ## Environment Variables
@@ -37,8 +36,11 @@ Optional environment-based configuration:
 - `VC_SERVER`
 - `VC_USER`
 - `VC_PASS`
-- `PK_VMDK_PATH`
-- `SECUREBOOT_DISK_PATH` for `Invoke-KekUpdate.ps1`
+- `PK_VMDK_PATH` for PK disk path override
+- `KEK_VMDK_PATH` for KEK disk path override
+- `SECUREBOOT_DISK_PATH` as a generic disk path fallback
+
+Disk path precedence is `-DiskPath`, then mode-specific env var (`PK_VMDK_PATH` or `KEK_VMDK_PATH`), then `SECUREBOOT_DISK_PATH`, then the built-in default for `-UpdateType`.
 
 Linux/macOS shell example:
 
@@ -48,7 +50,7 @@ export VC_USER="administrator@vsphere.local"
 read -rsp 'vCenter password: ' VC_PASS; echo
 export VC_PASS
 export PK_VMDK_PATH='[iso] secureboot.vmdk'
-export SECUREBOOT_DISK_PATH='[iso] securebootkek.vmdk'
+export KEK_VMDK_PATH='[iso] securebootkek.vmdk'
 ```
 
 Windows PowerShell example:
@@ -58,12 +60,12 @@ $env:VC_SERVER = "vcenter.example.local"
 $env:VC_USER = "administrator@vsphere.local"
 $env:VC_PASS = Read-Host "vCenter password"
 $env:PK_VMDK_PATH = "[iso] secureboot.vmdk"
-$env:SECUREBOOT_DISK_PATH = "[iso] securebootkek.vmdk"
+$env:KEK_VMDK_PATH = "[iso] securebootkek.vmdk"
 ```
 
 ## Usage
 
-`Invoke-PkUpdate.ps1` does not prompt for credentials when started with `-File`.
+`Invoke-SecureBootUpdate.ps1` does not prompt for credentials when started with `-File`.
 Use one of these approaches:
 
 1. Connect first in the same PowerShell process (`Connect-VIServer ...`) and then run the script.
@@ -75,39 +77,47 @@ Important: set environment variables in the same shell/process family that launc
 
 Path style note:
 
-- Linux/macOS shells typically use `./Invoke-PkUpdate.ps1`.
-- Windows PowerShell typically uses `.\Invoke-PkUpdate.ps1`.
+- Linux/macOS shells typically use `./Invoke-SecureBootUpdate.ps1`.
+- Windows PowerShell typically uses `.\Invoke-SecureBootUpdate.ps1`.
 
 ### Single VM Mode
 
-Run full PK update workflow:
+Run PK update workflow:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm"
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType PK
 ```
 
 Windows PowerShell equivalent:
 
 ```powershell
-.\Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -Username "administrator@vsphere.local" -Password (Read-Host "vCenter password" -AsSecureString)
+.\Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType PK -Username "administrator@vsphere.local" -Password (Read-Host "vCenter password" -AsSecureString)
 ```
 
 Run cleanup-only mode:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -CleanupArtifactsOnly
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType PK -CleanupArtifactsOnly
 ```
 
-Override PK disk path directly:
+Override disk path directly:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -PkDiskPath "[iso] secureboot.vmdk"
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType PK -DiskPath "[iso] secureboot.vmdk"
 ```
 
-Run the separate KEK update workflow using the same certificate disk path:
+Run KEK update workflow:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-KekUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -DiskPath "[iso] securebootkek.vmdk"
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType KEK
+```
+
+KEK default disk path is `[iso] securebootkek.vmdk`. PK default disk path is `[iso] secureboot.vmdk`.
+
+Override KEK disk path directly:
+
+```bash
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -VMName "target-vm" -UpdateType KEK -DiskPath "[iso] securebootkek.vmdk"
 ```
 
 ### Batch Mode (CSV)
@@ -115,19 +125,13 @@ pwsh -NoProfile -File ./Invoke-KekUpdate.ps1 -VCServer "vcenter.example.local" -
 Create a CSV file with the following columns:
 
 - `VMName` (required)
-- `PkDiskPath` (optional - defaults to global `-PkDiskPath`)
-- `SnapshotName` (optional - auto-generated if omitted)
-
-For `Invoke-KekUpdate.ps1`, use `DiskPath` instead of `PkDiskPath`:
-
-- `VMName` (required)
-- `DiskPath` (optional - defaults to global `-DiskPath`)
+- `DiskPath` (optional - defaults by `-UpdateType`)
 - `SnapshotName` (optional - auto-generated if omitted)
 
 Example `vms.csv`:
 
 ```csv
-VMName,PkDiskPath,SnapshotName
+VMName,DiskPath,SnapshotName
 vmware-linux,[iso] secureboot.vmdk,pre-pk-update-vmware-linux-20260410
 webserver-01,[iso] secureboot.vmdk,
 db-server-02,
@@ -142,16 +146,16 @@ webserver-01,[iso] securebootkek.vmdk,
 db-server-02,
 ```
 
-Run batch mode:
+Run PK batch mode:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-PkUpdate.ps1 -VCServer "vcenter.example.local" -CsvPath "./vms.csv"
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -UpdateType PK -CsvPath "./vms.csv"
 ```
 
 Run KEK batch mode:
 
 ```bash
-pwsh -NoProfile -File ./Invoke-KekUpdate.ps1 -VCServer "vcenter.example.local" -CsvPath "./kek-vms.csv"
+pwsh -NoProfile -File ./Invoke-SecureBootUpdate.ps1 -VCServer "vcenter.example.local" -UpdateType KEK -CsvPath "./kek-vms.csv"
 ```
 
 Batch behavior:
@@ -162,11 +166,11 @@ Batch behavior:
 ### Connection Reuse
 
 If you already have an active vCenter connection in your PowerShell session, you can omit `-VCServer`.
-This only works when `Connect-VIServer` and `Invoke-PkUpdate.ps1` run in the same PowerShell process/session:
+This only works when `Connect-VIServer` and `Invoke-SecureBootUpdate.ps1` run in the same PowerShell process/session:
 
 ```powershell
 Connect-VIServer -Server "vcenter.example.local"  # once
-.\Invoke-PkUpdate.ps1 -VMName "target-vm"  # reuses the same PowerShell session connection
+.\Invoke-SecureBootUpdate.ps1 -VMName "target-vm" -UpdateType PK  # reuses the same PowerShell session connection
 ```
 
 ## PK Disk Preparation (VMDK)
@@ -197,15 +201,13 @@ Windows example:
 - Format as FAT32 (Disk Management or `format /FS:FAT32 X:`).
 - Copy `WindowsOEMDevicesPK.der` to the new volume.
 
-Then place or upload the prepared VMDK in a datastore and set `PK_VMDK_PATH`.
+Then place or upload the prepared VMDK in a datastore and pass `-DiskPath`, set the mode-specific env var (`PK_VMDK_PATH` or `KEK_VMDK_PATH`), or set `SECUREBOOT_DISK_PATH`.
 
-For KEK updates, copy `KEK-2023.der` to the same FAT32 disk and run `Invoke-KekUpdate.ps1` with `-DiskPath` or `SECUREBOOT_DISK_PATH`.
+For KEK updates, copy `KEK-2023.der` to a FAT32 disk and run `Invoke-SecureBootUpdate.ps1` with `-UpdateType KEK`.
 
 ## Tagging
 
-On successful completion, the script adds a vCenter tag (`PK-Fixed`) to the VM in the category `PK Update Status`. This helps track which VMs have been updated.
-
-`Invoke-KekUpdate.ps1` assigns `KEK-Fixed` in the `KEK Update Status` category.
+On successful completion, the script assigns a mode-specific vCenter tag. PK assigns `PK-Fixed` in `PK Update Status`; KEK assigns `KEK-Fixed` in `KEK Update Status`.
 
 ## Status Checker
 
@@ -250,9 +252,10 @@ If any value is missing, set it in the shell where you run `pwsh -File`.
 
 ## Logging
 
-Default log file:
+Default log files:
 
-- `./pk-update-log.jsonl`
+- PK: `./pk-update-log.jsonl`
+- KEK: `./kek-update-log.jsonl`
 
 Each run appends one JSON line including status, VM, vCenter, snapshot info, disk paths, and error details.
 
@@ -260,7 +263,7 @@ Each run appends one JSON line including status, VM, vCenter, snapshot info, dis
 
 - Keep the pre-update snapshot until validation is complete.
 - VMware does not allow detaching a disk that is part of an active snapshot chain.
-- Cleanup mode removes snapshots and then detaches/deletes staged PK disk artifacts without changing VM power state.
+- Cleanup mode removes snapshots and then detaches/deletes staged update disk artifacts without changing VM power state.
 
 ## License
 

@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-Automates Secure Boot PK update workflow for a vSphere VM.
+Automates Secure Boot PK or KEK update workflow for a vSphere VM.
 
 .DESCRIPTION
-This script performs an end-to-end PK enrollment flow:
+This script performs an end-to-end Secure Boot variable enrollment flow:
 1) Pre-check snapshot state
-2) Stage PK VMDK in VM datastore folder
+2) Stage update VMDK in VM datastore folder
 3) Attach disk and snapshot VM
 4) Enable EFI auth bypass + force firmware setup
 5) Send HID key sequence for enrollment menus
 6) Cleanup VM settings and power state
 
-Use -CleanupArtifactsOnly to remove snapshots, detach PK disk, and delete
-the staged PK VMDK from the VM folder after validation.
+Use -CleanupArtifactsOnly to remove snapshots, detach the update disk, and
+delete the staged VMDK from the VM folder after validation.
 #>
 
 param(
@@ -33,13 +33,17 @@ param(
     [SecureString]$Password,
 
     [Parameter(Mandatory = $false)]
-    [string]$PkDiskPath = "[iso] secureboot.vmdk",
+    [ValidateSet("PK", "KEK")]
+    [string]$UpdateType = "PK",
 
     [Parameter(Mandatory = $false)]
-    [string]$SnapshotName = ("pre-pk-update-" + (Get-Date -Format "yyyyMMdd-HHmmss")),
+    [string]$DiskPath,
 
     [Parameter(Mandatory = $false)]
-    [string]$LogPath = "./pk-update-log.jsonl",
+    [string]$SnapshotName,
+
+    [Parameter(Mandatory = $false)]
+    [string]$LogPath,
 
     [Parameter(Mandatory = $false)]
     [double]$InitialDelaySec = 0,
@@ -72,8 +76,53 @@ if ($env:VC_PASS -and -not $PSBoundParameters.ContainsKey("Password")) {
     $Password = ConvertTo-SecureString $env:VC_PASS -AsPlainText -Force
 }
 
-if ($env:PK_VMDK_PATH -and -not $PSBoundParameters.ContainsKey("PkDiskPath")) {
-    $PkDiskPath = $env:PK_VMDK_PATH
+if (-not $PSBoundParameters.ContainsKey("DiskPath")) {
+    if ($UpdateType -eq "PK" -and $env:PK_VMDK_PATH) {
+        $DiskPath = $env:PK_VMDK_PATH
+    }
+    elseif ($UpdateType -eq "KEK" -and $env:KEK_VMDK_PATH) {
+        $DiskPath = $env:KEK_VMDK_PATH
+    }
+    elseif ($env:SECUREBOOT_DISK_PATH) {
+        $DiskPath = $env:SECUREBOOT_DISK_PATH
+    }
+}
+
+$updateConfig = switch ($UpdateType) {
+    "PK" {
+        [pscustomobject]@{
+            DiskPath           = "[iso] secureboot.vmdk"
+            SnapshotPrefix     = "pre-pk-update"
+            LogPath            = "./pk-update-log.jsonl"
+            TagName            = "PK-Fixed"
+            TagCategoryName    = "PK Update Status"
+            SnapshotDescription = "Pre Microsoft PK enrollment"
+            VariableName       = "PK"
+        }
+    }
+    "KEK" {
+        [pscustomobject]@{
+            DiskPath           = "[iso] securebootkek.vmdk"
+            SnapshotPrefix     = "pre-kek-update"
+            LogPath            = "./kek-update-log.jsonl"
+            TagName            = "KEK-Fixed"
+            TagCategoryName    = "KEK Update Status"
+            SnapshotDescription = "Pre Microsoft KEK enrollment"
+            VariableName       = "KEK"
+        }
+    }
+}
+
+if (-not $DiskPath) {
+    $DiskPath = $updateConfig.DiskPath
+}
+
+if (-not $SnapshotName) {
+    $SnapshotName = "$($updateConfig.SnapshotPrefix)-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+}
+
+if (-not $LogPath) {
+    $LogPath = $updateConfig.LogPath
 }
 
 if (Get-Command Set-PowerCLIConfiguration -ErrorAction SilentlyContinue) {
@@ -84,10 +133,10 @@ $runId = [Guid]::NewGuid().ToString()
 $snapshotCreatedAtUtc = $null
 $status = "started"
 $failureMessage = $null
-$sourcePkDiskPath = $PkDiskPath
-$attachPkDiskPath = $PkDiskPath
-$pkFixedTagName = "PK-Fixed"
-$pkFixedTagCategoryName = "PK Update Status"
+$sourceDiskPath = $DiskPath
+$attachDiskPath = $DiskPath
+$fixedTagName = $updateConfig.TagName
+$fixedTagCategoryName = $updateConfig.TagCategoryName
 $openedVIServerConnection = $false
 $activeVIServerConnection = $null
 $currentVMName = $VMName
@@ -143,8 +192,9 @@ function Write-RunLog {
         timestampUtc         = (Get-Date).ToUniversalTime().ToString("o")
         vcServer             = $VCServer
         vmName               = $currentVMName
-        sourcePkDiskPath     = $sourcePkDiskPath
-        attachPkDiskPath     = $attachPkDiskPath
+        updateType           = $UpdateType
+        sourceDiskPath       = $sourceDiskPath
+        attachDiskPath       = $attachDiskPath
         snapshotName         = $SnapshotNameValue
         snapshotCreatedAtUtc = $SnapshotCreatedUtc
         status               = $Status
@@ -161,7 +211,7 @@ function New-GeneratedSnapshotName {
         [string]$TargetVMName
     )
 
-    return "pre-pk-update-$TargetVMName-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    return "$($updateConfig.SnapshotPrefix)-$TargetVMName-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 }
 
 function Get-TargetVmSpecs {
@@ -184,7 +234,8 @@ function Get-TargetVmSpecs {
     if ($SingleVMName) {
         return @([pscustomobject]@{
             VMName       = $SingleVMName
-            PkDiskPath   = $PkDiskPath
+            UpdateType   = $UpdateType
+            DiskPath     = $DiskPath
             SnapshotName = $SnapshotName
         })
     }
@@ -202,12 +253,25 @@ function Get-TargetVmSpecs {
             throw "CSV file '$resolvedCsvPath' must contain a non-empty 'VMName' column for every row."
         }
 
-        $rowPkDiskPath = $PkDiskPath
+        $rowUpdateType = $UpdateType
+        $rowDiskPath = $DiskPath
         $rowSnapshotName = New-GeneratedSnapshotName -TargetVMName ([string]$rowVmName.Value)
 
-        $pkDiskProperty = $row.PSObject.Properties["PkDiskPath"]
-        if ($pkDiskProperty -and -not [string]::IsNullOrWhiteSpace([string]$pkDiskProperty.Value)) {
-            $rowPkDiskPath = [string]$pkDiskProperty.Value
+        $updateTypeProperty = $row.PSObject.Properties["UpdateType"]
+        if ($updateTypeProperty -and -not [string]::IsNullOrWhiteSpace([string]$updateTypeProperty.Value)) {
+            $csvUpdateType = ([string]$updateTypeProperty.Value).ToUpperInvariant()
+            if ($csvUpdateType -notin @("PK", "KEK")) {
+                throw "CSV file '$resolvedCsvPath' has invalid UpdateType '$csvUpdateType' for VM '$($rowVmName.Value)'. Valid values are PK and KEK."
+            }
+
+            if ($csvUpdateType -ne $UpdateType) {
+                throw "CSV file '$resolvedCsvPath' has UpdateType '$csvUpdateType' for VM '$($rowVmName.Value)', but this run is '$UpdateType'. Run PK and KEK batches separately."
+            }
+        }
+
+        $diskProperty = $row.PSObject.Properties["DiskPath"]
+        if ($diskProperty -and -not [string]::IsNullOrWhiteSpace([string]$diskProperty.Value)) {
+            $rowDiskPath = [string]$diskProperty.Value
         }
 
         $snapshotProperty = $row.PSObject.Properties["SnapshotName"]
@@ -217,7 +281,8 @@ function Get-TargetVmSpecs {
 
         $targets += [pscustomobject]@{
             VMName       = [string]$rowVmName.Value
-            PkDiskPath   = $rowPkDiskPath
+            UpdateType   = $rowUpdateType
+            DiskPath     = $rowDiskPath
             SnapshotName = $rowSnapshotName
         }
     }
@@ -418,20 +483,20 @@ function Ensure-VmTag {
     return $tag
 }
 
-function Set-PkFixedTag {
+function Set-FixedTag {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM
     )
 
-    $tag = Ensure-VmTag -TagName $pkFixedTagName -CategoryName $pkFixedTagCategoryName
+    $tag = Ensure-VmTag -TagName $fixedTagName -CategoryName $fixedTagCategoryName
     $existingAssignment = Get-TagAssignment -Server $activeVIServerConnection -Entity $VM -Tag $tag -ErrorAction SilentlyContinue
     if ($existingAssignment) {
-        Write-Status "Tag '$pkFixedTagName' is already assigned to VM '$($VM.Name)'."
+        Write-Status "Tag '$fixedTagName' is already assigned to VM '$($VM.Name)'."
         return
     }
 
-    Write-Status "Assigning tag '$pkFixedTagName' to VM '$($VM.Name)'..."
+    Write-Status "Assigning tag '$fixedTagName' to VM '$($VM.Name)'..."
     New-TagAssignment -Server $activeVIServerConnection -Entity $VM -Tag $tag | Out-Null
 }
 
@@ -575,7 +640,7 @@ function Parse-DatastorePath {
     }
 }
 
-function Resolve-PkDiskPathForVm {
+function Resolve-UpdateDiskPathForVm {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
@@ -600,11 +665,11 @@ function Resolve-PkDiskPathForVm {
     $destinationDiskPath = "[$($vmPathParts.Datastore)] $vmFolder/$sourceFileName"
 
     if ($destinationDiskPath -eq $SourceDiskPath) {
-        Write-Status "PK disk already on VM datastore/folder: '$destinationDiskPath'."
+        Write-Status "$($updateConfig.VariableName) disk already on VM datastore/folder: '$destinationDiskPath'."
         return $destinationDiskPath
     }
 
-    Write-Status "Copying PK disk to VM datastore folder..."
+    Write-Status "Copying $($updateConfig.VariableName) disk to VM datastore folder..."
     Write-Status "  Source: $SourceDiskPath"
     Write-Status "  Dest:   $destinationDiskPath"
 
@@ -631,7 +696,7 @@ function Resolve-PkDiskPathForVm {
         if ($copyTask.Info.State -ne "success") {
             $copyError = Get-TaskErrorMessage -TaskError $copyTask.Info.Error
             if ($copyError -and $copyError -match "already exists") {
-                Write-Status "Destination PK disk already exists, reusing it."
+                Write-Status "Destination $($updateConfig.VariableName) disk already exists, reusing it."
             }
             else {
                 throw "CopyVirtualDisk_Task failed: $copyError"
@@ -641,7 +706,7 @@ function Resolve-PkDiskPathForVm {
     catch {
         $msg = $_.Exception.Message
         if ($msg -match "already exists") {
-            Write-Status "Destination PK disk already exists, reusing it."
+            Write-Status "Destination $($updateConfig.VariableName) disk already exists, reusing it."
         }
         else {
             throw
@@ -697,7 +762,7 @@ function Remove-VimTaskAndWait {
     }
 }
 
-function Cleanup-PkArtifacts {
+function Cleanup-UpdateArtifacts {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
@@ -706,14 +771,14 @@ function Cleanup-PkArtifacts {
         [string]$SourceDiskPath,
 
         [Parameter(Mandatory = $false)]
-        [string]$SnapshotNameFilter = "pre-pk-update-*"
+        [string]$SnapshotNameFilter = "$($updateConfig.SnapshotPrefix)-*"
     )
 
     $targetPath = Get-VmFolderDiskPath -VM $VM -SourceDiskPath $SourceDiskPath
     $targetLeaf = ((Parse-DatastorePath -PathValue $targetPath).Relative -split '/')[-1]
     $targetStem = [System.IO.Path]::GetFileNameWithoutExtension($targetLeaf)
 
-    # Remove PK-update snapshots before disk detach/delete.
+    # Remove update snapshots before disk detach/delete.
     $snapshots = Get-Snapshot -VM $VM -ErrorAction SilentlyContinue
     if ($snapshots) {
         $targetSnapshots = @($snapshots | Where-Object { $_.Name -like $SnapshotNameFilter })
@@ -739,19 +804,19 @@ function Cleanup-PkArtifacts {
 
     if ($disksToDetach.Count -gt 0) {
         $detachPaths = ($disksToDetach | ForEach-Object { if ($_.Filename) { $_.Filename } else { $_.FileName } }) -join ", "
-        Write-Status "Detaching PK disk(s): $detachPaths"
+        Write-Status "Detaching $($updateConfig.VariableName) disk(s): $detachPaths"
         $disksToDetach | Remove-HardDisk -Confirm:$false -DeletePermanently:$false | Out-Null
     }
     else {
-        Write-Status "No attached PK disk found to detach."
+        Write-Status "No attached $($updateConfig.VariableName) disk found to detach."
     }
 
     $datacenterView = ($VM | Get-Datacenter | Select-Object -First 1 | Get-View)
     $serviceInstance = Get-View ServiceInstance
     $vdm = Get-View -Id $serviceInstance.Content.VirtualDiskManager
 
-    # Delete only the staged PK disk in the VM folder.
-    Write-Status "Deleting PK disk in VM folder: $targetPath"
+    # Delete only the staged update disk in the VM folder.
+    Write-Status "Deleting $($updateConfig.VariableName) disk in VM folder: $targetPath"
     try {
         $deleteTaskRef = $vdm.DeleteVirtualDisk_Task($targetPath, $datacenterView.MoRef)
         Remove-VimTaskAndWait -TaskRef $deleteTaskRef -ActionName "DeleteVirtualDisk_Task"
@@ -759,7 +824,7 @@ function Cleanup-PkArtifacts {
     catch {
         $msg = $_.Exception.Message
         if ($msg -match "Could not find" -or $msg -match "No such file" -or $msg -match "was not found") {
-            Write-Status "PK disk file already absent in VM folder."
+            Write-Status "$($updateConfig.VariableName) disk file already absent in VM folder."
         }
         else {
             throw
@@ -767,7 +832,7 @@ function Cleanup-PkArtifacts {
     }
 }
 
-function Find-PkHardDisk {
+function Find-UpdateHardDisk {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
@@ -807,7 +872,7 @@ function Find-PkHardDisk {
     return @($byLeaf)
 }
 
-function Get-PkDiskScsiAddress {
+function Get-UpdateDiskScsiAddress {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
@@ -837,18 +902,18 @@ function Get-PkDiskScsiAddress {
     })
 
     if ($matches.Count -eq 0) {
-        throw "Attached PK disk '$TargetDatastorePath' could not be found on VM '$($VM.Name)' after attach."
+        throw "Attached $($updateConfig.VariableName) disk '$TargetDatastorePath' could not be found on VM '$($VM.Name)' after attach."
     }
 
     if ($matches.Count -gt 1) {
         $paths = ($matches | ForEach-Object { $_.Backing.FileName }) -join ", "
-        throw "Attached PK disk '$TargetDatastorePath' matched multiple VM disks: $paths"
+        throw "Attached $($updateConfig.VariableName) disk '$TargetDatastorePath' matched multiple VM disks: $paths"
     }
 
     $disk = $matches[0]
     $controller = $controllersByKey[[int]$disk.ControllerKey]
     if (-not $controller) {
-        throw "Unable to resolve SCSI controller for attached PK disk '$TargetDatastorePath'."
+        throw "Unable to resolve SCSI controller for attached $($updateConfig.VariableName) disk '$TargetDatastorePath'."
     }
 
     return [pscustomobject]@{
@@ -857,7 +922,7 @@ function Get-PkDiskScsiAddress {
     }
 }
 
-function Move-PkDiskToLastScsiUnit {
+function Move-UpdateDiskToLastScsiUnit {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM,
@@ -866,13 +931,13 @@ function Move-PkDiskToLastScsiUnit {
         [string]$TargetDatastorePath
     )
 
-    $pkDisk = @(Find-PkHardDisk -VM $VM -TargetDatastorePath $TargetDatastorePath)
-    if ($pkDisk.Count -ne 1) {
-        throw "Expected exactly one attached PK disk for '$TargetDatastorePath', found $($pkDisk.Count)."
+    $updateDisk = @(Find-UpdateHardDisk -VM $VM -TargetDatastorePath $TargetDatastorePath)
+    if ($updateDisk.Count -ne 1) {
+        throw "Expected exactly one attached $($updateConfig.VariableName) disk for '$TargetDatastorePath', found $($updateDisk.Count)."
     }
 
     $vmView = Get-CurrentVMView -VM $VM
-    $pkDiskDevice = $pkDisk[0].ExtensionData
+    $updateDiskDevice = $updateDisk[0].ExtensionData
     $controllers = @($vmView.Config.Hardware.Device | Where-Object {
         $_ -is [VMware.Vim.VirtualSCSIController]
     } | Sort-Object -Property BusNumber -Descending)
@@ -887,7 +952,7 @@ function Move-PkDiskToLastScsiUnit {
         $usedUnits = @($vmView.Config.Hardware.Device | Where-Object {
             ($_ -is [VMware.Vim.VirtualDisk]) -and
             $_.ControllerKey -eq $controller.Key -and
-            $_.Key -ne $pkDiskDevice.Key
+            $_.Key -ne $updateDiskDevice.Key
         } | ForEach-Object { [int]$_.UnitNumber })
 
         $maxUnit = 15
@@ -907,24 +972,24 @@ function Move-PkDiskToLastScsiUnit {
     }
 
     if ($null -eq $targetUnit) {
-        throw "No available SCSI unit found on existing SCSI controllers for PK disk."
+        throw "No available SCSI unit found on existing SCSI controllers for $($updateConfig.VariableName) disk."
     }
 
-    if ([int]$pkDiskDevice.ControllerKey -eq [int]$targetController.Key -and [int]$pkDiskDevice.UnitNumber -eq [int]$targetUnit) {
-        Write-Status "PK disk already attached at SCSI $($targetController.BusNumber):$targetUnit."
+    if ([int]$updateDiskDevice.ControllerKey -eq [int]$targetController.Key -and [int]$updateDiskDevice.UnitNumber -eq [int]$targetUnit) {
+        Write-Status "$($updateConfig.VariableName) disk already attached at SCSI $($targetController.BusNumber):$targetUnit."
         return
     }
 
     $spec = New-Object VMware.Vim.VirtualMachineConfigSpec
     $spec.DeviceChange = @(New-Object VMware.Vim.VirtualDeviceConfigSpec)
     $spec.DeviceChange[0].Operation = "edit"
-    $spec.DeviceChange[0].Device = $pkDiskDevice
+    $spec.DeviceChange[0].Device = $updateDiskDevice
     $spec.DeviceChange[0].Device.ControllerKey = $targetController.Key
     $spec.DeviceChange[0].Device.UnitNumber = [int]$targetUnit
 
-    Write-Status "Moving PK disk to SCSI $($targetController.BusNumber):$targetUnit..."
+    Write-Status "Moving $($updateConfig.VariableName) disk to SCSI $($targetController.BusNumber):$targetUnit..."
     $taskRef = $vmView.ReconfigVM_Task($spec)
-    Remove-VimTaskAndWait -TaskRef $taskRef -ActionName "ReconfigVM_Task move PK disk"
+    Remove-VimTaskAndWait -TaskRef $taskRef -ActionName "ReconfigVM_Task move $($updateConfig.VariableName) disk"
 }
 
 function New-UsbKeyEvent {
@@ -1002,7 +1067,7 @@ function Wait-Step {
     Start-Sleep -Seconds $Seconds
 }
 
-function Invoke-HidSequence {
+function Invoke-PkHidSequence {
     param(
         [Parameter(Mandatory = $true)]
         [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM
@@ -1056,7 +1121,86 @@ function Invoke-HidSequence {
     Wait-Step -Seconds $StepWaitSec -Reason "FIRE!"
 }
 
-function Invoke-PkUpdateForVm {
+function Invoke-KekHidSequence {
+    param(
+        [Parameter(Mandatory = $true)]
+        [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM
+    )
+
+    # USB HID keyboard usage IDs.
+    $hid = @{
+        ENTER = 0x28
+        UP    = 0x52
+        DOWN  = 0x51
+    }
+
+    $vmView = Get-CurrentVMView -VM $VM
+    if ($InitialDelaySec -gt 0) {
+        Write-Status "Sequence starts in $InitialDelaySec sec..."
+        Start-Sleep -Seconds $InitialDelaySec
+    }
+
+    # KEK route: Enter Setup > Secure Boot Configuration > KEK Options > Enroll KEK.
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 20 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds 1.0 -Reason "after 20 DOWN"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.UP -Repeat 2 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "UP"
+    Wait-Step -Seconds $StepWaitSec -Reason "after 2 UP"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "after first ENTER"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 3 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds $StepWaitSec -Reason "after 3 DOWN"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Select Secure Boot Configuration"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds $StepWaitSec -Reason "Select KEK Options"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Open KEK Options"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Select Enroll KEK"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Open file picker"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds 1.0 -Reason "Select cert disk"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Open cert disk"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds $StepWaitSec -Reason "Select KEK file"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Confirm KEK file"
+
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.DOWN -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "DOWN"
+    Wait-Step -Seconds 1.0 -Reason "Select Commit Changes and Exit"
+    Send-UsbKeyPress -VMView $vmView -UsbHidCode $hid.ENTER -Repeat 1 -HoldMs $KeyHoldMs -GapMs $InterKeyMs -Label "ENTER"
+    Wait-Step -Seconds $StepWaitSec -Reason "Commit KEK update"
+}
+
+function Invoke-HidSequence {
+    param(
+        [Parameter(Mandatory = $true)]
+        [VMware.VimAutomation.ViCore.Types.V1.Inventory.VirtualMachine]$VM
+    )
+
+    if ($UpdateType -eq "KEK") {
+        Invoke-KekHidSequence -VM $VM
+    }
+    else {
+        Invoke-PkHidSequence -VM $VM
+    }
+}
+
+function Invoke-SecureBootUpdateForVm {
     param(
         [Parameter(Mandatory = $true)]
         [psobject]$Target
@@ -1067,15 +1211,15 @@ function Invoke-PkUpdateForVm {
     $script:snapshotCreatedAtUtc = $null
     $script:status = "started"
     $script:failureMessage = $null
-    $script:sourcePkDiskPath = $Target.PkDiskPath
-    $script:attachPkDiskPath = $Target.PkDiskPath
+    $script:sourceDiskPath = $Target.DiskPath
+    $script:attachDiskPath = $Target.DiskPath
 
     try {
         $vm = Resolve-VM -Name $Target.VMName -VIServer $activeVIServerConnection
 
         if ($CleanupArtifactsOnly) {
             Write-Status "Running cleanup-only mode for VM '$($Target.VMName)'..."
-            Cleanup-PkArtifacts -VM $vm -SourceDiskPath $sourcePkDiskPath
+        Cleanup-UpdateArtifacts -VM $vm -SourceDiskPath $sourceDiskPath
             $script:status = "success"
             Write-Status "Cleanup-only workflow completed for VM '$($Target.VMName)'."
             return [pscustomobject]@{
@@ -1100,24 +1244,24 @@ function Invoke-PkUpdateForVm {
 
         Ensure-PoweredOff -VM $vm
 
-        $script:attachPkDiskPath = Resolve-PkDiskPathForVm -VM $vm -SourceDiskPath $sourcePkDiskPath
+        $script:attachDiskPath = Resolve-UpdateDiskPathForVm -VM $vm -SourceDiskPath $sourceDiskPath
 
-        Write-Status "Attaching PK disk '$attachPkDiskPath'..."
-        $pkDiskExisting = @(Find-PkHardDisk -VM $vm -TargetDatastorePath $attachPkDiskPath)
-        if ($pkDiskExisting.Count -eq 0) {
-            New-HardDisk -VM $vm -DiskPath $attachPkDiskPath -Confirm:$false | Out-Null
+        Write-Status "Attaching $($updateConfig.VariableName) disk '$attachDiskPath'..."
+        $updateDiskExisting = @(Find-UpdateHardDisk -VM $vm -TargetDatastorePath $attachDiskPath)
+        if ($updateDiskExisting.Count -eq 0) {
+            New-HardDisk -VM $vm -DiskPath $attachDiskPath -Confirm:$false | Out-Null
         }
         else {
-            Write-Status "PK disk already attached, continuing."
+            Write-Status "$($updateConfig.VariableName) disk already attached, continuing."
         }
 
-        Move-PkDiskToLastScsiUnit -VM $vm -TargetDatastorePath $attachPkDiskPath
+        Move-UpdateDiskToLastScsiUnit -VM $vm -TargetDatastorePath $attachDiskPath
 
-        $pkDiskScsiAddress = Get-PkDiskScsiAddress -VM $vm -TargetDatastorePath $attachPkDiskPath
-        Write-Status "PK disk attached at SCSI $($pkDiskScsiAddress.BusNumber):$($pkDiskScsiAddress.UnitNumber)."
+        $updateDiskScsiAddress = Get-UpdateDiskScsiAddress -VM $vm -TargetDatastorePath $attachDiskPath
+        Write-Status "$($updateConfig.VariableName) disk attached at SCSI $($updateDiskScsiAddress.BusNumber):$($updateDiskScsiAddress.UnitNumber)."
 
         Write-Status "Creating snapshot '$($Target.SnapshotName)'..."
-        New-Snapshot -VM $vm -Name $Target.SnapshotName -Description "Pre Microsoft PK enrollment" -Memory:$false -Quiesce:$false | Out-Null
+        New-Snapshot -VM $vm -Name $Target.SnapshotName -Description $updateConfig.SnapshotDescription -Memory:$false -Quiesce:$false | Out-Null
         $script:snapshotCreatedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
         Write-RunLog -Status "snapshot_created" -SnapshotCreatedUtc $snapshotCreatedAtUtc -SnapshotNameValue $Target.SnapshotName
 
@@ -1141,33 +1285,33 @@ function Invoke-PkUpdateForVm {
         Write-Status "Clearing forced firmware setup flag..."
         Set-EnterFirmwareSetup -VM $vm -Enabled $false
 
-        Write-Status "Detaching PK disk '$attachPkDiskPath'..."
+        Write-Status "Detaching $($updateConfig.VariableName) disk '$attachDiskPath'..."
         $postUpdateSnapshots = Get-Snapshot -VM $vm -ErrorAction SilentlyContinue
         if ($postUpdateSnapshots) {
-            Write-StatusWarning "Skipping PK disk detach: snapshot(s) exist. Remove snapshot(s) first, then detach the PK disk."
+            Write-StatusWarning "Skipping $($updateConfig.VariableName) disk detach: snapshot(s) exist. Remove snapshot(s) first, then detach the disk."
         }
         else {
-            $pkDisk = @(Find-PkHardDisk -VM $vm -TargetDatastorePath $attachPkDiskPath)
+            $updateDisk = @(Find-UpdateHardDisk -VM $vm -TargetDatastorePath $attachDiskPath)
 
-            if ($pkDisk.Count -eq 1) {
-                $pkDisk | Remove-HardDisk -Confirm:$false -DeletePermanently:$false | Out-Null
+            if ($updateDisk.Count -eq 1) {
+                $updateDisk | Remove-HardDisk -Confirm:$false -DeletePermanently:$false | Out-Null
             }
-            elseif ($pkDisk.Count -gt 1) {
-                $paths = ($pkDisk | ForEach-Object { if ($_.Filename) { $_.Filename } else { $_.FileName } }) -join ", "
-                Write-StatusWarning "Multiple matching PK disks found: $paths. Remove manually to avoid detaching the wrong disk."
+            elseif ($updateDisk.Count -gt 1) {
+                $paths = ($updateDisk | ForEach-Object { if ($_.Filename) { $_.Filename } else { $_.FileName } }) -join ", "
+                Write-StatusWarning "Multiple matching $($updateConfig.VariableName) disks found: $paths. Remove manually to avoid detaching the wrong disk."
             }
             else {
-                Write-StatusWarning "PK disk not found by path. Remove manually if still attached."
+                Write-StatusWarning "$($updateConfig.VariableName) disk not found by path. Remove manually if still attached."
             }
         }
 
         Write-Status "Powering on VM '$($Target.VMName)'..."
         Ensure-PoweredOn -VM $vm
 
-        Set-PkFixedTag -VM $vm
+        Set-FixedTag -VM $vm
 
         $script:status = "success"
-        Write-Status "PK update workflow completed for VM '$($Target.VMName)'."
+        Write-Status "$($updateConfig.VariableName) update workflow completed for VM '$($Target.VMName)'."
         return [pscustomobject]@{
             VMName = $Target.VMName
             Status = $status
@@ -1244,7 +1388,7 @@ try {
 
     foreach ($target in $targets) {
         Write-Status "Starting VM '$($target.VMName)'..."
-        $batchResults += @(Invoke-PkUpdateForVm -Target $target)
+        $batchResults += @(Invoke-SecureBootUpdateForVm -Target $target)
     }
 
     $failedTargets = @($batchResults | Where-Object { $_.Status -eq "failed" })
